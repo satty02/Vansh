@@ -86,6 +86,16 @@ Environment variables only apply to new deployments, so:
    the login page says "Too many wrong attempts" and blocks that IP for 15 minutes.
    (Try it from your phone on mobile data so your main connection is not blocked.)
 
+### Keeping the database awake
+
+Upstash archives free databases after 14 days without any commands, and the site then
+fails to log in with "Could not reach the database". `vercel.json` runs a daily cron
+(06:00 UTC) that calls `/api/keep-alive`, which writes one small key to Redis so the
+database never sits idle. You can see it under **Settings > Cron Jobs**.
+
+Optional: add a `CRON_SECRET` environment variable (any random string of 16+ characters)
+in Production. Vercel then sends it with each cron call and the route rejects calls without it.
+
 ### Loading the sample family (optional)
 
 `npm run seed` writes a 26-person sample family over 5 generations to whatever Redis

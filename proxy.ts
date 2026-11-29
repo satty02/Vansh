@@ -4,6 +4,8 @@ import { isValidSession, SESSION_COOKIE } from "./lib/session";
 // Runs before every page and API route (Next.js 16 calls middleware "proxy").
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
+  // The daily cron has no session cookie; the route checks CRON_SECRET itself.
+  if (pathname === "/api/keep-alive") return NextResponse.next();
   const loggedIn = await isValidSession(request.cookies.get(SESSION_COOKIE)?.value);
 
   if (pathname === "/login" || pathname === "/api/login") {
