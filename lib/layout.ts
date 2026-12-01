@@ -5,6 +5,7 @@
 import dagre from "@dagrejs/dagre";
 import type { Edge, Node } from "@xyflow/react";
 import { assignBusLanes, buildRoutedPaths, type RoutableEdge } from "./edge-routing";
+import type { HeadBridge } from "./heads-view";
 import { buildIndex, byBirthYear, isFamilyHead } from "./tree";
 import type { Person } from "./types";
 
@@ -24,6 +25,8 @@ export type PersonNode = Node<
     pathTotal?: number;
     /** Set on someone who married in and whose own family can be shown or folded away. */
     inLaws?: { count: number; open: boolean };
+    /** Set in Heads-only mode for expanding/collapsing a head's immediate family. */
+    headToggle?: { hiddenCount: number; expanded: boolean };
   },
   "person"
 >;
@@ -156,7 +159,12 @@ function siblingConstraints(
   return constraints;
 }
 
-export function layoutTree(people: Person[]): TreeLayout {
+export interface LayoutOptions {
+  bridges?: HeadBridge[];
+  compact?: boolean;
+}
+
+export function layoutTree(people: Person[], options?: LayoutOptions): TreeLayout {
   const index = buildIndex(people);
   const { byId } = index;
   const spouses = new Map<string, Set<string>>();
@@ -176,7 +184,13 @@ export function layoutTree(people: Person[]): TreeLayout {
   groups.forEach((ids, i) => ids.forEach((id) => groupOf.set(id, i)));
 
   const graph = new dagre.graphlib.Graph();
-  graph.setGraph({ rankdir: "TB", nodesep: 48, ranksep: 116, marginx: 24, marginy: 24 });
+  graph.setGraph({
+    rankdir: "TB",
+    nodesep: options?.compact ? 26 : 48,
+    ranksep: options?.compact ? 84 : 116,
+    marginx: 24,
+    marginy: 24,
+  });
   graph.setDefaultEdgeLabel(() => ({}));
   groups.forEach((ids, i) => {
     graph.setNode(`g${i}`, { width: ids.length * NODE_WIDTH + (ids.length - 1) * SPOUSE_GAP, height: NODE_HEIGHT });
@@ -187,6 +201,12 @@ export function layoutTree(people: Person[]): TreeLayout {
       const to = groupOf.get(p.id)!;
       if (from !== to) graph.setEdge(`g${from}`, `g${to}`);
     }
+  }
+  for (const b of options?.bridges ?? []) {
+    if (!byId.has(b.parentId) || !byId.has(b.childId)) continue;
+    const from = groupOf.get(b.parentId)!;
+    const to = groupOf.get(b.childId)!;
+    if (from !== to) graph.setEdge(`g${from}`, `g${to}`);
   }
   dagre.layout(graph, { constraints: siblingConstraints(people, groups, groupOf, parentsOf) });
 
@@ -216,6 +236,7 @@ export function layoutTree(people: Person[]): TreeLayout {
     sourceHandle: string;
     target: string;
     targetHandle: string;
+    dashed?: boolean;
     routable: RoutableEdge;
   }> = [];
 
@@ -314,6 +335,7 @@ export function layoutTree(people: Person[]): TreeLayout {
     ty: number;
     parents: string[];
     unionLeft?: string;
+    dashed?: boolean;
   }
 
   const childLinksBySource = new Map<string, ChildLink[]>();
@@ -368,6 +390,31 @@ export function layoutTree(people: Person[]): TreeLayout {
     }
   }
 
+  for (const b of options?.bridges ?? []) {
+    const parent = byId.get(b.parentId);
+    const child = byId.get(b.childId);
+    if (!parent || !child) continue;
+    const pp = position.get(parent.id)!;
+    const pc = position.get(child.id)!;
+    const id = `b:${parent.id}:${child.id}`;
+    const list = childLinksBySource.get(parent.id) ?? [];
+    list.push({
+      child,
+      id,
+      source: parent.id,
+      sourceHandle: "b",
+      groupKey: `p:${parent.id}`,
+      sx: pp.x + NODE_WIDTH / 2,
+      sy: pp.y + NODE_HEIGHT,
+      tx: pc.x + NODE_WIDTH / 2,
+      ty: pc.y,
+      parents: [parent.id],
+      dashed: true,
+    });
+    childLinksBySource.set(parent.id, list);
+    linkEdges.set(pairKey(parent.id, child.id), [id]);
+  }
+
   const laneInputs = [...childLinksBySource.entries()].map(([sourceId, links]) => {
     const sx = links[0].sx;
     const sy = links[0].sy;
@@ -387,6 +434,7 @@ export function layoutTree(people: Person[]): TreeLayout {
         sourceHandle: l.sourceHandle,
         target: l.child.id,
         targetHandle: "t",
+        dashed: l.dashed,
         routable: {
           id: l.id,
           groupKey: l.groupKey,
@@ -410,7 +458,7 @@ export function layoutTree(people: Person[]): TreeLayout {
       target: spec.target,
       targetHandle: spec.targetHandle,
       type: "heritage",
-      style: EDGE_STYLE,
+      style: spec.dashed ? { stroke: "#B5A692", strokeWidth: 1.5, strokeDasharray: "5 5" } : EDGE_STYLE,
       data: {
         d: paths.d,
         reverseD: paths.reverseD,

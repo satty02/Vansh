@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { buildHeadsView } from "@/lib/heads-view";
 import { inLawFamilies, openFor, shownPeople } from "@/lib/inlaws";
 import { layoutTree, pairKey } from "@/lib/layout";
 import { buildIndex, closeFamilyOf, familyOf, isFamilyHead } from "@/lib/tree";
@@ -22,12 +23,16 @@ type Panel =
   | null;
 
 type View = "tree" | "stack";
+type TreeMode = "heads" | "all";
 /** Who is highlighted, and which pairs of them to draw the lines between. */
 type Selection = { ids: string[]; pairs: Array<[string, string]> } & Pick<Highlight, "headId" | "focusId" | "path">;
 
 export default function FamilyApp({ initialPeople }: { initialPeople: Person[] }) {
   const [people, setPeople] = useState(initialPeople);
   const [view, setView] = useState<View>("tree");
+  const [treeMode, setTreeMode] = useState<TreeMode>("heads");
+  const [expandedHeads, setExpandedHeads] = useState<Set<string>>(new Set());
+  const [fitTrigger, setFitTrigger] = useState(0);
   const [panel, setPanel] = useState<Panel>(null);
   const [selection, setSelection] = useState<Selection | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -50,11 +55,43 @@ export default function FamilyApp({ initialPeople }: { initialPeople: Person[] }
   const inLaws = useMemo(() => inLawFamilies(people), [people]);
   const [open, setOpen] = useState<Set<string>>(new Set());
   const shown = useMemo(() => shownPeople(inLaws, open), [inLaws, open]);
-  const layout = useMemo(() => layoutTree(people.filter((p) => shown.has(p.id))), [people, shown]);
+  const visibleBase = useMemo(() => people.filter((p) => shown.has(p.id)), [people, shown]);
+
+  const activePersonId =
+    panel?.kind === "profile" ? panel.id : panel?.kind === "person" ? panel.id : panel?.kind === "family" ? panel.id : undefined;
+
+  const alwaysVisibleIds = useMemo(() => {
+    const ids = new Set<string>(selection?.ids);
+    if (activePersonId) ids.add(activePersonId);
+    return ids;
+  }, [selection, activePersonId]);
+
+  const headsView = useMemo(
+    () => buildHeadsView(visibleBase, expandedHeads, alwaysVisibleIds),
+    [visibleBase, expandedHeads, alwaysVisibleIds],
+  );
+
+  const layout = useMemo(
+    () =>
+      treeMode === "heads"
+        ? layoutTree(headsView.people, { bridges: headsView.bridges, compact: expandedHeads.size === 0 })
+        : layoutTree(visibleBase),
+    [treeMode, headsView, visibleBase, expandedHeads.size],
+  );
+
   const toggles = useMemo(
     () => new Map([...inLaws.families].filter(([id]) => shown.has(id)).map(([id, ids]) => [id, { count: ids.length, open: open.has(id) }])),
     [inLaws, shown, open],
   );
+  const headToggles = useMemo(() => {
+    if (treeMode !== "heads") return undefined;
+    const map = new Map<string, { hiddenCount: number; expanded: boolean }>();
+    for (const [id, hiddenCount] of headsView.hiddenCounts) {
+      map.set(id, { hiddenCount, expanded: expandedHeads.has(id) });
+    }
+    return map;
+  }, [treeMode, headsView, expandedHeads]);
+
   const allOpen = inLaws.families.size > 0 && [...inLaws.families.keys()].every((id) => open.has(id));
   const toggleInLaws = (id: string) =>
     setOpen((prev) => {
@@ -73,9 +110,6 @@ export default function FamilyApp({ initialPeople }: { initialPeople: Person[] }
   }, [selection, nodeIds, layout]);
   const head = selection?.headId ? index.byId.get(selection.headId) : undefined;
   const focused = selection?.focusId ? index.byId.get(selection.focusId) : undefined;
-
-  const activePersonId =
-    panel?.kind === "profile" ? panel.id : panel?.kind === "person" ? panel.id : panel?.kind === "family" ? panel.id : undefined;
 
   // Lights up the given people and the lines between any of the given pairs, opening any
   // folded family they are in.
@@ -97,12 +131,51 @@ export default function FamilyApp({ initialPeople }: { initialPeople: Person[] }
     setPanel({ kind: "profile", id });
   }
 
+  function toggleHead(id: string) {
+    const isExpanded = expandedHeads.has(id);
+    const next = new Set(expandedHeads);
+    if (isExpanded) {
+      next.delete(id);
+      setExpandedHeads(next);
+      if (selection?.headId === id) setSelection(null);
+      if (next.size === 0) setFitTrigger((n) => n + 1);
+      return;
+    }
+    next.add(id);
+    setExpandedHeads(next);
+    const family = familyOf(index, id);
+    highlightPeople(family, allPairs(family), { headId: id });
+  }
+
+  function selectFromTree(id: string) {
+    if (treeMode === "heads" && isFamilyHead(index, id)) {
+      const hasHidden = (headsView.hiddenCounts.get(id) ?? 0) > 0;
+      if (hasHidden || expandedHeads.has(id)) {
+        toggleHead(id);
+        return;
+      }
+    }
+    selectPerson(id);
+  }
+
+  function switchTreeMode(nextMode: TreeMode) {
+    setTreeMode(nextMode);
+    if (nextMode === "heads") {
+      setFitTrigger((n) => n + 1);
+    }
+  }
+
   function toggleHighlightForPerson(id: string) {
     if (selection?.headId === id || selection?.focusId === id) {
       setSelection(null);
       return;
     }
     if (isFamilyHead(index, id)) {
+      setExpandedHeads((prev) => {
+        const next = new Set(prev);
+        next.add(id);
+        return next;
+      });
       const family = familyOf(index, id);
       highlightPeople(family, allPairs(family), { headId: id });
     } else {
@@ -175,6 +248,25 @@ export default function FamilyApp({ initialPeople }: { initialPeople: Person[] }
     if (focusId) touched.push(focusId);
     if (panel?.kind === "person" && panel.id) touched.push(panel.id);
     setOpen((prev) => openFor(inLawFamilies(next), prev, touched));
+
+    if (focusId) {
+      const nextIdx = buildIndex(next);
+      const savedPerson = nextIdx.byId.get(focusId);
+      if (savedPerson) {
+        const headsToOpen: string[] = [];
+        if (savedPerson.fatherId && isFamilyHead(nextIdx, savedPerson.fatherId)) headsToOpen.push(savedPerson.fatherId);
+        for (const s of savedPerson.spouseIds) if (isFamilyHead(nextIdx, s)) headsToOpen.push(s);
+        if (isFamilyHead(nextIdx, savedPerson.id)) headsToOpen.push(savedPerson.id);
+        if (headsToOpen.length > 0) {
+          setExpandedHeads((prev) => {
+            const copy = new Set(prev);
+            for (const h of headsToOpen) copy.add(h);
+            return copy;
+          });
+        }
+      }
+    }
+
     setPeople(next);
     setSelection(null);
     if (focusId && next.some((p) => p.id === focusId)) {
@@ -327,15 +419,19 @@ export default function FamilyApp({ initialPeople }: { initialPeople: Person[] }
               layout={layout}
               highlight={highlight}
               selectedId={activePersonId}
-              onSelect={selectPerson}
+              onSelect={selectFromTree}
+              fitScreen={treeMode === "heads" && expandedHeads.size === 0}
+              fitTrigger={fitTrigger}
               inLaws={toggles}
               onToggleInLaws={toggleInLaws}
+              headToggles={headToggles}
+              onToggleHead={toggleHead}
             />
           ) : (
             <StackView people={people} highlight={highlight} selectedId={activePersonId} onSelect={selectPerson} />
           )}
 
-          {/* View Switcher & In-laws toggle: thumb-friendly bottom-left on mobile, top-left on desktop */}
+          {/* View Switcher & Tree Mode HUD: thumb-friendly bottom-left on mobile, top-left on desktop */}
           {people.length > 0 && (
             <div className="pointer-events-none absolute bottom-4 left-3 z-10 flex flex-wrap items-center gap-2 pb-[env(safe-area-inset-bottom)] md:bottom-auto md:top-3 md:pb-0">
               <div
@@ -357,7 +453,60 @@ export default function FamilyApp({ initialPeople }: { initialPeople: Person[] }
                   </button>
                 ))}
               </div>
-              {view === "tree" && inLaws.families.size > 0 && (
+
+              {view === "tree" && headsView.headIds.size > 0 && (
+                <div
+                  role="group"
+                  aria-label="Tree detail"
+                  className="pointer-events-auto flex rounded-xl border border-[#DED4C4] bg-[#FFFDF9]/95 p-1 text-sm shadow-[0_4px_14px_-4px_rgba(31,26,23,0.12)] backdrop-blur-xs"
+                >
+                  {(
+                    [
+                      { key: "heads", label: "Heads" },
+                      { key: "all", label: "All" },
+                    ] as const
+                  ).map(({ key, label }) => (
+                    <button
+                      key={key}
+                      type="button"
+                      aria-pressed={treeMode === key}
+                      onClick={() => switchTreeMode(key)}
+                      className={`min-h-8 rounded-lg px-3 py-1 text-sm font-medium transition-colors ${
+                        treeMode === key ? "bg-[#2D6A62] text-white shadow-2xs" : "text-[#5C5045] hover:bg-[#F3EDE2]"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {view === "tree" && treeMode === "heads" && expandedHeads.size > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExpandedHeads(new Set());
+                    setSelection(null);
+                    setFitTrigger((n) => n + 1);
+                  }}
+                  className="pointer-events-auto min-h-10 rounded-xl border border-[#DED4C4] bg-[#FFFDF9]/95 px-3 py-1.5 text-sm font-medium text-[#1F1A17] shadow-[0_4px_14px_-4px_rgba(31,26,23,0.12)] backdrop-blur-xs hover:bg-[#F3EDE2]"
+                >
+                  Collapse all
+                </button>
+              )}
+
+              {view === "tree" && treeMode === "heads" && expandedHeads.size === 0 && (
+                <button
+                  type="button"
+                  title="Fit all heads onto one screen"
+                  onClick={() => setFitTrigger((n) => n + 1)}
+                  className="pointer-events-auto min-h-10 rounded-xl border border-[#DED4C4] bg-[#FFFDF9]/95 px-3 py-1.5 text-sm font-medium text-[#1F1A17] shadow-[0_4px_14px_-4px_rgba(31,26,23,0.12)] backdrop-blur-xs hover:bg-[#F3EDE2]"
+                >
+                  Fit screen
+                </button>
+              )}
+
+              {view === "tree" && treeMode === "all" && inLaws.families.size > 0 && (
                 <button
                   type="button"
                   title={allOpen ? "Fold away every in-law family" : "Show every in-law family"}
@@ -384,6 +533,15 @@ export default function FamilyApp({ initialPeople }: { initialPeople: Person[] }
                     onClick={() => setPanel({ kind: "profile", id: highlightTargetId })}
                   >
                     Profile
+                  </button>
+                )}
+                {head && treeMode === "heads" && expandedHeads.has(head.id) && (
+                  <button
+                    type="button"
+                    className="shrink-0 rounded-full bg-white/20 px-2.5 py-1 text-xs font-semibold hover:bg-white/30"
+                    onClick={() => toggleHead(head.id)}
+                  >
+                    Collapse
                   </button>
                 )}
                 <button
@@ -487,10 +645,14 @@ export default function FamilyApp({ initialPeople }: { initialPeople: Person[] }
                 <span>Family head (father with children in the tree)</span>
               </li>
               <li className="flex items-center gap-3">
-                <span className="shrink-0 rounded-full border border-[#D8CFC0] bg-[#FFFDF9] px-2 py-0.5 text-[10px] font-semibold text-[#4A4036]">
+                <span className="shrink-0 rounded-full border border-[#2D6A62]/35 bg-[#FFFDF9] px-2 py-0.5 text-[10px] font-semibold text-[#22524B]">
                   +4 family
                 </span>
-                <span>Tap to expand or fold a married-in spouse&apos;s family branch</span>
+                <span>Tap a head or badge to expand their wife and children</span>
+              </li>
+              <li className="flex items-center gap-3">
+                <span aria-hidden className="w-5 shrink-0 border-t-2 border-dashed border-[#B5A692]" />
+                <span>Connection via a currently folded spouse or parent</span>
               </li>
             </ul>
           </div>

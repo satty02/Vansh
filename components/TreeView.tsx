@@ -16,7 +16,15 @@ import {
   type NodeTypes,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import { NODE_HEIGHT, NODE_WIDTH, pairKey, type HeritageEdge as HeritageEdgeType, type PersonNode, type TreeLayout, type UnionNode } from "@/lib/layout";
+import {
+  NODE_HEIGHT,
+  NODE_WIDTH,
+  pairKey,
+  type HeritageEdge as HeritageEdgeType,
+  type PersonNode,
+  type TreeLayout,
+  type UnionNode,
+} from "@/lib/layout";
 import HeritageEdge from "./HeritageEdge";
 import { genderStyle, HEAD_HINT, HeadTag } from "./person-style";
 
@@ -33,18 +41,24 @@ export interface Highlight {
 
 /** Opens or folds away the family of someone who married in. */
 const ToggleInLaws = createContext<(id: string) => void>(() => {});
+/** Expands or collapses a head's immediate family in Heads-only mode. */
+const ToggleHead = createContext<(id: string) => void>(() => {});
 const SelectedPerson = createContext<string | undefined>(undefined);
 
 // Zero-size, invisible handles so lines meet exactly at the card edge or union point.
 const hiddenHandle = { opacity: 0, pointerEvents: "none" as const, width: 0, height: 0, minWidth: 0, minHeight: 0, border: 0 };
 
 function PersonCard({ data }: NodeProps<PersonNode>) {
-  const { person, isHead, inLaws, state = "normal", pathIndex, pathTotal } = data;
+  const { person, isHead, inLaws, headToggle, state = "normal", pathIndex, pathTotal } = data;
   const { border, tint, stripe } = genderStyle[person.gender];
   const toggleInLaws = useContext(ToggleInLaws);
+  const toggleHead = useContext(ToggleHead);
   const selectedId = useContext(SelectedPerson);
   const isSelected = selectedId === person.id;
   const isEndpoint = pathIndex !== undefined && pathTotal !== undefined && (pathIndex === 0 || pathIndex === pathTotal - 1);
+
+  const showHeadToggle = headToggle && (headToggle.expanded || headToggle.hiddenCount > 0);
+  const showInLaws = !showHeadToggle && inLaws;
 
   return (
     <div
@@ -83,14 +97,36 @@ function PersonCard({ data }: NodeProps<PersonNode>) {
         </div>
       </div>
 
-      {(person.nickname || person.birthYear !== undefined || inLaws) && (
+      {(person.nickname || person.birthYear !== undefined || showHeadToggle || showInLaws) && (
         <div className="mt-1 flex items-center justify-between gap-1.5">
           <div className="min-w-0 truncate text-xs text-[#6B5E52] tabular-nums">
             {person.nickname && <span className="italic">&ldquo;{person.nickname}&rdquo;</span>}
             {person.nickname && person.birthYear !== undefined && " · "}
             {person.birthYear !== undefined && `b. ${person.birthYear}`}
           </div>
-          {inLaws && (
+          {showHeadToggle && (
+            <button
+              type="button"
+              className={`nodrag nopan shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold leading-none transition-colors ${
+                headToggle.expanded
+                  ? "border-[#8C3B2B]/40 bg-[#8C3B2B]/10 text-[#8C3B2B] hover:bg-[#8C3B2B]/20"
+                  : "border-[#2D6A62]/35 bg-[#FFFDF9] text-[#22524B] hover:bg-[#E2EFEA]"
+              }`}
+              title={
+                headToggle.expanded
+                  ? `Collapse ${person.name}'s family`
+                  : `Expand ${person.name}'s family (${headToggle.hiddenCount} more)`
+              }
+              aria-expanded={headToggle.expanded}
+              onClick={(event) => {
+                event.stopPropagation();
+                toggleHead(person.id);
+              }}
+            >
+              {headToggle.expanded ? "− Hide" : `+${headToggle.hiddenCount} family`}
+            </button>
+          )}
+          {showInLaws && (
             <button
               type="button"
               className={`nodrag nopan shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold leading-none transition-colors ${
@@ -105,7 +141,7 @@ function PersonCard({ data }: NodeProps<PersonNode>) {
                 toggleInLaws(person.id);
               }}
             >
-              {inLaws.open ? "− family" : `+${inLaws.count} family`}
+              {inLaws.open ? "− in-laws" : `+${inLaws.count} in-laws`}
             </button>
           )}
         </div>
@@ -141,9 +177,16 @@ interface Props {
   highlight: Highlight | null;
   selectedId?: string;
   onSelect: (id: string) => void;
+  /** When true, initial load & fit-all prioritize fitting the entire tree onto one screen. */
+  fitScreen?: boolean;
+  /** Incremented by parent when the tree should smoothly refit onto one screen. */
+  fitTrigger?: number;
   /** People who married in and have a family to show or fold away. */
   inLaws: Map<string, { count: number; open: boolean }>;
   onToggleInLaws: (id: string) => void;
+  /** Head expand/collapse state in Heads-only mode. */
+  headToggles?: Map<string, { hiddenCount: number; expanded: boolean }>;
+  onToggleHead?: (id: string) => void;
 }
 
 const MIN_READABLE_ZOOM = 0.6;
@@ -151,7 +194,16 @@ const MIN_READABLE_ZOOM = 0.6;
 // size and fitView would skip them. This makes it use their declared size instead.
 const FIT_ALL = { includeHiddenNodes: true };
 
-function Flow({ layout, highlight, selectedId, onSelect, inLaws }: Omit<Props, "onToggleInLaws">) {
+function Flow({
+  layout,
+  highlight,
+  selectedId,
+  onSelect,
+  fitScreen = false,
+  fitTrigger = 0,
+  inLaws,
+  headToggles,
+}: Omit<Props, "onToggleInLaws" | "onToggleHead">) {
   const { fitView, setViewport } = useReactFlow();
   const store = useStoreApi();
 
@@ -196,11 +248,12 @@ function Flow({ layout, highlight, selectedId, onSelect, inLaws }: Omit<Props, "
         const state = highlight ? (highlight.nodeIds.has(node.id) ? ("highlight" as const) : ("dim" as const)) : undefined;
         const pathIndex = pathOrder.get(node.id);
         const pathTotal = highlight?.path?.length;
-        return state || inLaws.has(node.id) || pathIndex !== undefined
-          ? { ...node, data: { ...node.data, state, inLaws: inLaws.get(node.id), pathIndex, pathTotal } }
+        const headToggle = headToggles?.get(node.id);
+        return state || inLaws.has(node.id) || headToggle || pathIndex !== undefined
+          ? { ...node, data: { ...node.data, state, inLaws: inLaws.get(node.id), headToggle, pathIndex, pathTotal } }
           : node;
       }),
-    [layout, highlight, inLaws, pathOrder, highlightedUnions],
+    [layout, highlight, inLaws, headToggles, pathOrder, highlightedUnions],
   );
 
   const edges = useMemo<HeritageEdgeType[]>(
@@ -246,11 +299,24 @@ function Flow({ layout, highlight, selectedId, onSelect, inLaws }: Omit<Props, "
     return () => clearTimeout(timer);
   }, [selectedId, highlighted, fitView]);
 
-  // Opening view: the whole tree if it fits at a readable size, otherwise the oldest
-  // generation at a readable zoom (pan and pinch to explore the rest).
+  // Refit the entire visible tree on one screen when requested (e.g. Collapse all or Fit screen).
+  useEffect(() => {
+    if (fitTrigger === 0) return;
+    const timer = setTimeout(() => {
+      fitView({ ...FIT_ALL, padding: 0.08, duration: 400, maxZoom: 1 });
+    }, 50);
+    return () => clearTimeout(timer);
+  }, [fitTrigger, fitView]);
+
+  // Opening view: fit everything on one screen in Heads-only overview (or when it fits at a
+  // readable zoom); otherwise show the oldest generation at a readable zoom.
   function showStart() {
     const people = layout.nodes.filter((n) => n.type === "person");
     if (people.length === 0) return;
+    if (fitScreen) {
+      fitView({ ...FIT_ALL, maxZoom: 1, padding: 0.08 });
+      return;
+    }
     const { width, height } = store.getState();
     const xs = people.map((n) => n.position.x);
     const ys = people.map((n) => n.position.y);
@@ -307,13 +373,15 @@ function Flow({ layout, highlight, selectedId, onSelect, inLaws }: Omit<Props, "
   );
 }
 
-export default function TreeView({ onToggleInLaws, selectedId, ...props }: Props) {
+export default function TreeView({ onToggleInLaws, onToggleHead, selectedId, ...props }: Props) {
   return (
     <ReactFlowProvider>
       <ToggleInLaws.Provider value={onToggleInLaws}>
-        <SelectedPerson.Provider value={selectedId}>
-          <Flow {...props} selectedId={selectedId} />
-        </SelectedPerson.Provider>
+        <ToggleHead.Provider value={onToggleHead ?? (() => {})}>
+          <SelectedPerson.Provider value={selectedId}>
+            <Flow {...props} selectedId={selectedId} />
+          </SelectedPerson.Provider>
+        </ToggleHead.Provider>
       </ToggleInLaws.Provider>
     </ReactFlowProvider>
   );

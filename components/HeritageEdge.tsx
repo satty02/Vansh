@@ -10,6 +10,7 @@ export default function HeritageEdge({ data, style }: EdgeProps<HeritageEdgeType
   const activePath = reverse ? reverseD : d;
   const baseStroke = typeof style?.stroke === "string" ? style.stroke : "#C4B8A5";
   const baseWidth = typeof style?.strokeWidth === "number" ? style.strokeWidth : 1.75;
+  const baseDash = typeof style?.strokeDasharray === "string" ? style.strokeDasharray : undefined;
 
   if (highlighted) {
     return (
@@ -58,13 +59,14 @@ export default function HeritageEdge({ data, style }: EdgeProps<HeritageEdgeType
     <path
       d={d}
       fill="none"
-      pathLength={1}
+      pathLength={baseDash ? undefined : 1}
       stroke={baseStroke}
       strokeWidth={baseWidth}
+      strokeDasharray={baseDash}
       strokeLinecap="round"
       strokeLinejoin="round"
       style={{ opacity: dim ? 0.16 : 1, transition: "opacity 220ms ease" }}
-      className={dim ? undefined : "vansh-edge-draw"}
+      className={dim || baseDash ? undefined : "vansh-edge-draw"}
     />
   );
 }
